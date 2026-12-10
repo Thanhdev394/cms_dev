@@ -13,6 +13,17 @@ fi
 export CMS_CONFIG="$CMS_CONFIG_PATH"
 export PATH="$VENV_PATH/bin:$PATH"
 
+report_smoke_error() {
+    local status="$1"
+    local line="$2"
+    local command="$3"
+    command="${command//$'\n'/ }"
+    printf '::error title=CMS smoke command failed::line %s; exit %s; command: %s\n' \
+        "$line" "$status" "$command"
+    return "$status"
+}
+trap 'report_smoke_error "$?" "${BASH_LINENO[0]:-0}" "$BASH_COMMAND"' ERR
+
 CMS_LOG_DIR="/var/local/log/cms"
 dump_scoring_timeout_diagnostics() {
     local service log_path
@@ -278,10 +289,17 @@ client = RemoteServiceClient(ServiceCoord("EvaluationService", 0))
 client.connect()
 try:
     if not client.wait_for_connection(timeout=10):
-        raise SystemExit("EvaluationService did not accept new_submission RPC")
+        message = "EvaluationService did not accept new_submission RPC"
+        print("::error title=EvaluationService notification failed::" + message)
+        raise SystemExit(message)
     # cmsAddSubmission sends a best-effort notification. Confirm the RPC here
     # so a committed row cannot silently wait for the periodic database sweep.
-    client.new_submission(submission_id=submission_id).get(timeout=30)
+    try:
+        client.new_submission(submission_id=submission_id).get(timeout=30)
+    except Exception as error:
+        message = f"new_submission RPC failed: {type(error).__name__}: {error}"
+        print("::error title=EvaluationService notification failed::" + message)
+        raise
     print(f"EvaluationService acknowledged new_submission for {submission_id}.")
 finally:
     client.disconnect()
@@ -322,12 +340,17 @@ while time.monotonic() < deadline:
                 )
                 if result.scored():
                     if round(float(result.score), 2) != 100.0:
-                        raise SystemExit("Expected score 100.0, got " + last_status)
+                        error_message = "Expected score 100.0, got " + last_status
+                        print(error_message, file=sys.stderr)
+                        print("::error title=CMS submission score incorrect::" + error_message)
+                        raise SystemExit(1)
                     print("Freopen C++ submission scored 100.0.")
                     break
     time.sleep(2)
 else:
-    print("Submission was not scored within 240 seconds: " + last_status, file=sys.stderr)
+    error_message = "Submission was not scored within 240 seconds: " + last_status
+    print(error_message, file=sys.stderr)
+    print("::error title=CMS submission scoring timeout::" + error_message)
     raise SystemExit(124)
 PY
 SCORE_STATUS=$?
