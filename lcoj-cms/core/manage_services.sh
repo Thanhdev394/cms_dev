@@ -6,7 +6,9 @@ CMS_CONFIG="/usr/local/etc/cms.conf"
 RANKING_CONFIG="/usr/local/etc/cms_ranking.toml"
 PROCTOR_SCRIPT="/opt/lcoj-cms/proctor-hub/proctor_server.py"
 LOG_DIR="/var/log/cms"
-EVIDENCE_DIR="/var/local/log/cms/proctor_evidence"
+CMS_FILE_LOG_DIR="/var/local/log/cms"
+EVIDENCE_DIR="$CMS_FILE_LOG_DIR/proctor_evidence"
+ISOLATE_BIN="/usr/local/bin/isolate"
 ACTION="${1:-}"
 CONTEST_ID="${2:-}"
 
@@ -102,6 +104,56 @@ raise SystemExit(1)
 PY
 }
 
+verify_isolate_ready() {
+    if [[ ! -x "$ISOLATE_BIN" ]]; then
+        echo "ERROR: Isolate is not installed at $ISOLATE_BIN." >&2
+        exit 1
+    fi
+    if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
+        echo "ERROR: CMS evaluation requires the cgroups v2 filesystem; /sys/fs/cgroup/cgroup.controllers is missing." >&2
+        exit 1
+    fi
+    if [[ ! -d /run/systemd/system ]] || ! command -v systemctl >/dev/null 2>&1; then
+        echo "ERROR: systemd is not running. On first WSL setup, run 'wsl --shutdown' and reopen Ubuntu after installing CMS." >&2
+        exit 1
+    fi
+    as_root systemctl start isolate.service
+    if ! as_root systemctl is-active --quiet isolate.service; then
+        echo "ERROR: isolate.service is not active; inspect 'journalctl -u isolate.service'." >&2
+        exit 1
+    fi
+    as_root "$ISOLATE_BIN" --check-config
+    local cg_root
+    cg_root="$(as_root "$ISOLATE_BIN" --print-cg-root)"
+    if [[ "$cg_root" != /sys/fs/cgroup/* || \
+          ! -d "$cg_root" || ! -f "$cg_root/cgroup.controllers" ]]; then
+        echo "ERROR: Isolate did not resolve a delegated cgroups v2 root (got '$cg_root')." >&2
+        exit 1
+    fi
+
+    # CMS Worker uses Isolate as the unprivileged CMS user. Exercise the
+    # setuid binary, subuid mappings, and delegated cgroup before launching CMS.
+    if ! as_service_user "$ISOLATE_BIN" --box-id=0 --cg --init; then
+        echo "ERROR: Isolate could not initialize a cgroup sandbox as $SERVICE_USER." >&2
+        exit 1
+    fi
+    if ! as_service_user "$ISOLATE_BIN" --box-id=0 --cg --run -- /bin/true; then
+        as_service_user "$ISOLATE_BIN" --box-id=0 --cg --cleanup || true
+        echo "ERROR: Isolate could not execute a test command as $SERVICE_USER." >&2
+        exit 1
+    fi
+    as_service_user "$ISOLATE_BIN" --box-id=0 --cg --cleanup
+    echo "Isolate cgroups v2 sandbox check passed ($cg_root)."
+}
+
+link_cms_logs() {
+    local service
+    for service in EvaluationService Worker Checker ScoringService ResourceService; do
+        as_root ln -sfn "$CMS_FILE_LOG_DIR/${service}-0/last.log" \
+            "$CMS_FILE_LOG_DIR/${service}.log"
+    done
+}
+
 start_stack() {
     if [[ ! "$CONTEST_ID" =~ ^[0-9]+$ ]] || [[ "$CONTEST_ID" -lt 1 ]]; then
         echo "ERROR: pass a positive CMS contest id to start." >&2
@@ -116,9 +168,9 @@ start_stack() {
         exit 1
     fi
     as_root install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0755 \
-        "$LOG_DIR" /var/local/log/cms
-    as_root install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0755 \
-        "$EVIDENCE_DIR"
+        "$LOG_DIR" "$CMS_FILE_LOG_DIR" "$EVIDENCE_DIR"
+    verify_isolate_ready
+    link_cms_logs
     if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
         as_root systemctl start postgresql || as_root service postgresql start
     else

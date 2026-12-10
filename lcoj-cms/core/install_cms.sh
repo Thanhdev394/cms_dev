@@ -207,11 +207,104 @@ ISOLATE_TEMP=""
 if [[ ! -f "$ISOLATE_SOURCE/Makefile" ]]; then
     ISOLATE_TEMP="$(mktemp -d "${TMPDIR:-/tmp}/lcoj-isolate.XXXXXX")"
     ISOLATE_SOURCE="$ISOLATE_TEMP/isolate"
-    git clone --depth 1 https://github.com/ioi/isolate.git "$ISOLATE_SOURCE"
+    git clone --depth 1 --branch v2.7 https://github.com/ioi/isolate.git "$ISOLATE_SOURCE"
 fi
 make -C "$ISOLATE_SOURCE" isolate
 as_root make -C "$ISOLATE_SOURCE" install
-as_root chmod 4755 /usr/local/bin/isolate
+
+# The upstream source build does not run the Debian package post-install
+# hooks. Create the subuid account required by Isolate, and configure its
+# systemd-delegated cgroup v2 subtree explicitly.
+if ! getent group isolate >/dev/null 2>&1; then
+    as_root groupadd --system isolate
+fi
+as_root chown root:isolate /usr/local/bin/isolate
+as_root chmod 4754 /usr/local/bin/isolate
+if [[ "$SERVICE_USER" != root ]]; then
+    as_root usermod --append --groups isolate "$SERVICE_USER"
+fi
+if ! getent passwd isolate >/dev/null 2>&1; then
+    . /etc/os-release
+    if [[ "${ID:-}" == "ubuntu" && "${VERSION_CODENAME:-}" == "jammy" ]]; then
+        ADDUSER_COMMENT_FLAG="--gecos"
+    else
+        ADDUSER_COMMENT_FLAG="--comment"
+    fi
+    as_root adduser --quiet --disabled-login --ingroup isolate \
+        --home /nonexistent --no-create-home --shell /bin/false \
+        "$ADDUSER_COMMENT_FLAG" "" isolate
+fi
+python3 - /etc/subuid /etc/subgid <<'PY'
+from pathlib import Path
+import re
+import sys
+
+for filename in sys.argv[1:]:
+    path = Path(filename)
+    if not path.exists():
+        raise SystemExit(f"ERROR: required subordinate ID file is missing: {path}")
+    match = next((line for line in path.read_text(encoding="utf-8").splitlines()
+                  if re.fullmatch(r"isolate:[0-9]+:[0-9]+", line)), None)
+    if match is None or int(match.rsplit(":", 1)[1]) < 65000:
+        raise SystemExit(f"ERROR: isolate needs at least 65000 subordinate IDs in {path} for CMS worker box IDs.")
+PY
+
+# Use the upstream default.cf installed by `make install` rather than a
+# hand-written partial configuration. The pinned upstream v2.7 defaults
+# resolve to Ubuntu 22.04's cgroups-v2 layout and standard sandbox root.
+python3 - /usr/local/etc/isolate <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit(f"ERROR: Isolate did not install its config at {path}.")
+settings = {}
+for line in path.read_text(encoding="utf-8").splitlines():
+    line = line.partition("#")[0].strip()
+    if "=" in line:
+        key, value = (part.strip() for part in line.split("=", 1))
+        settings[key] = value
+expected = {
+    "box_root": "/var/local/lib/isolate",
+    "cg_root": "auto:/run/isolate/cgroup",
+    "subid_user": "isolate",
+}
+for key, value in expected.items():
+    if settings.get(key) != value:
+        raise SystemExit(
+            f"ERROR: {path} has {key}={settings.get(key)!r}, expected {value!r}."
+        )
+PY
+as_root /usr/local/bin/isolate --check-config
+as_root install -d -o root -g root -m 0755 /var/local/lib/isolate
+
+ISOLATE_UNIT="/usr/local/lib/systemd/system/isolate.service"
+if [[ ! -f "$ISOLATE_UNIT" ]]; then
+    echo "ERROR: Isolate systemd unit was not installed at $ISOLATE_UNIT." >&2
+    exit 1
+fi
+if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    as_root systemctl daemon-reload
+    as_root systemctl enable --now isolate.service
+    as_root systemctl is-active --quiet isolate.service
+    if [[ ! -f /sys/fs/cgroup/cgroup.controllers ]]; then
+        echo "ERROR: Isolate requires the cgroups v2 filesystem at /sys/fs/cgroup." >&2
+        exit 1
+    fi
+    ISOLATE_CG_ROOT="$(/usr/local/bin/isolate --print-cg-root)"
+    if [[ "$ISOLATE_CG_ROOT" != /sys/fs/cgroup/* || \
+          ! -d "$ISOLATE_CG_ROOT" || ! -f "$ISOLATE_CG_ROOT/cgroup.controllers" ]]; then
+        echo "ERROR: Isolate did not resolve a usable delegated cgroups v2 root." >&2
+        exit 1
+    fi
+else
+    as_root install -d -m 0755 /etc/systemd/system/multi-user.target.wants
+    as_root ln -sfn "$ISOLATE_UNIT" \
+        /etc/systemd/system/multi-user.target.wants/isolate.service
+    echo "Isolate cgroup v2 service is enabled; restart WSL with systemd before starting CMS."
+fi
+
 if [[ -n "$ISOLATE_TEMP" ]]; then
     rm -rf -- "$ISOLATE_TEMP"
 fi
@@ -278,7 +371,7 @@ backdoor = false
 file_log_debug = false
 stream_log_detailed = false
 temp_dir = "/tmp"
-log_dir = "$VENV_PATH/log"
+log_dir = "/var/local/log/cms"
 cache_dir = "$VENV_PATH/cache"
 data_dir = "$VENV_PATH/lib"
 run_dir = "$VENV_PATH/run"
@@ -341,7 +434,6 @@ ContestWebServer = [["127.0.0.1", 21000]]
 AdminWebServer = [["127.0.0.1", 21100]]
 ProxyService = [["127.0.0.1", 28600]]
 PrintingService = []
-TestFileCacher = []
 PrometheusExporter = []
 TelegramBot = []
 TOML
@@ -424,5 +516,5 @@ CMS virtualenv: $VENV_PATH
 CMS service user: $SERVICE_USER
 CMS admin user: $CMS_ADMIN_USER
 If the admin user was newly created without CMS_ADMIN_PASSWORD, its generated password is shown in the cmsAddAdmin output above.
-WSL systemd has been enabled in /etc/wsl.conf. Restart WSL before the first service start.
+If WSL systemd was not running during installation, run 'wsl --shutdown' and reopen Ubuntu before starting CMS.
 EOF

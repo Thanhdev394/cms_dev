@@ -13,6 +13,30 @@ fi
 export CMS_CONFIG="$CMS_CONFIG_PATH"
 export PATH="$VENV_PATH/bin:$PATH"
 
+CMS_LOG_DIR="/var/local/log/cms"
+dump_scoring_timeout_diagnostics() {
+    local service log_path
+    echo "===== scoring timeout diagnostics: CMS service logs (last 80 lines) =====" >&2
+    for service in EvaluationService Worker Checker ScoringService ResourceService; do
+        log_path="$CMS_LOG_DIR/$service.log"
+        echo "===== $log_path =====" >&2
+        if [[ -r "$log_path" ]]; then
+            tail -n 80 -- "$log_path" >&2 || true
+        else
+            echo "[missing or unreadable: $log_path]" >&2
+        fi
+    done
+    echo "===== /var/log/cms launch output (last 80 lines) =====" >&2
+    for log_path in /var/log/cms/resourceservice.log /var/log/cms/logservice.log; do
+        if [[ -r "$log_path" ]]; then
+            echo "===== $log_path =====" >&2
+            tail -n 80 -- "$log_path" >&2 || true
+        fi
+    done
+    echo "===== ps aux | grep cms =====" >&2
+    ps aux | grep cms >&2 || true
+}
+
 WORK_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/lcoj-cms-smoke.XXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 
@@ -121,6 +145,74 @@ if not pdf.startswith(b"%PDF-") or len(pdf) < 1000:
 print("A4 account-card PDF was generated.")
 PY
 
+# ResourceService owns the configured CMS service lifecycle. Start the stack
+# with this contest so it launches CWS, Checker, ScoringService,
+# EvaluationService, Worker, and the other configured services before grading.
+sudo bash "$SCRIPT_DIR/manage_services.sh" start "$CONTEST_ID"
+"$VENV_PATH/bin/python" <<'PY'
+import time
+
+from cms import ServiceCoord
+from cms.db.filecacher import FileCacher
+from cms.io import RemoteServiceClient
+
+CORE_SERVICES = (
+    "LogService",
+    "ResourceService",
+    "ScoringService",
+    "Checker",
+    "EvaluationService",
+    "Worker",
+)
+DEADLINE = time.monotonic() + 150
+last_error = "services have not been probed yet"
+
+
+def rpc(service_name, method="echo", **kwargs):
+    client = RemoteServiceClient(ServiceCoord(service_name, 0))
+    client.connect()
+    try:
+        if not client.wait_for_connection(timeout=2):
+            raise RuntimeError(f"{service_name} RPC connection timed out")
+        return getattr(client, method)(**kwargs).get(timeout=5)
+    finally:
+        client.disconnect()
+
+
+while time.monotonic() < DEADLINE:
+    try:
+        for name in CORE_SERVICES:
+            if rpc(name, string="cms-smoke-ready") != "cms-smoke-ready":
+                raise RuntimeError(f"{name} returned an invalid echo response")
+
+        workers = rpc("EvaluationService", "workers_status")
+        if not workers or not any(worker.get("connected") for worker in workers.values()):
+            raise RuntimeError(f"EvaluationService has no connected worker: {workers!r}")
+        queue = rpc("EvaluationService", "queue_status")
+        if not isinstance(queue, list):
+            raise RuntimeError(f"EvaluationService queue status is invalid: {queue!r}")
+
+        # CMS has no separate TestFileCacher daemon; FileCacher is an
+        # in-process DB-backed store used by ContestWebServer and Worker.
+        # Verify its actual configured backend before inserting the submission.
+        cacher = FileCacher()
+        payload = b"lcoj-cms-file-cacher-smoke"
+        digest = cacher.put_file_content(payload, "CI FileCacher readiness probe")
+        if FileCacher().get_file_content(digest) != payload:
+            raise RuntimeError("CMS FileCacher DB round-trip did not preserve bytes")
+
+        print("CMS RPC readiness passed: " + ", ".join(CORE_SERVICES))
+        print("EvaluationService queue RPC and connected Worker are ready.")
+        print("CMS FileCacher DB round-trip passed (no separate TestFileCacher daemon).")
+        break
+    except Exception as error:
+        last_error = f"{type(error).__name__}: {error}"
+        time.sleep(2)
+else:
+    raise SystemExit("CMS services were not ready within 150 seconds: " + last_error)
+PY
+
+
 SOLUTION="$WORK_DIR/solution.cpp"
 cat >"$SOLUTION" <<CPP
 #include <cstdio>
@@ -142,6 +234,51 @@ CPP
     --language "C++17 / g++" \
     "${USER_PREFIX}01" "$TASK_NAME"
 
+SUBMISSION_ID="$("$VENV_PATH/bin/python" - "$CONTEST_ID" "$TASK_NAME" "${USER_PREFIX}01" <<'PY'
+import sys
+from cms.db import Participation, SessionGen, Submission, Task, User
+
+contest_id = int(sys.argv[1])
+task_name, username = sys.argv[2:]
+with SessionGen() as session:
+    task = session.query(Task).filter(
+        Task.contest_id == contest_id, Task.name == task_name
+    ).one()
+    submission = (
+        session.query(Submission)
+        .join(Submission.participation)
+        .join(Participation.user)
+        .filter(Submission.task_id == task.id)
+        .filter(User.username == username)
+        .order_by(Submission.id.desc())
+        .first()
+    )
+    if submission is None:
+        raise SystemExit("cmsAddSubmission did not create a database row")
+    print(submission.id)
+PY
+)"
+"$VENV_PATH/bin/python" - "$SUBMISSION_ID" <<'PY'
+import sys
+
+from cms import ServiceCoord
+from cms.io import RemoteServiceClient
+
+submission_id = int(sys.argv[1])
+client = RemoteServiceClient(ServiceCoord("EvaluationService", 0))
+client.connect()
+try:
+    if not client.wait_for_connection(timeout=10):
+        raise SystemExit("EvaluationService did not accept new_submission RPC")
+    # cmsAddSubmission sends a best-effort notification. Confirm the RPC here
+    # so a committed row cannot silently wait for the periodic database sweep.
+    client.new_submission(submission_id=submission_id).get(timeout=30)
+    print(f"EvaluationService acknowledged new_submission for {submission_id}.")
+finally:
+    client.disconnect()
+PY
+
+set +e
 "$VENV_PATH/bin/python" - "$CONTEST_ID" "$TASK_NAME" "${USER_PREFIX}01" <<'PY'
 import sys
 import time
@@ -181,8 +318,18 @@ while time.monotonic() < deadline:
                     break
     time.sleep(2)
 else:
-    raise SystemExit("Submission was not scored within 240 seconds: " + last_status)
+    print("Submission was not scored within 240 seconds: " + last_status, file=sys.stderr)
+    raise SystemExit(124)
 PY
+SCORE_STATUS=$?
+set -e
+if [[ "$SCORE_STATUS" -eq 124 ]]; then
+    dump_scoring_timeout_diagnostics
+    exit 1
+elif [[ "$SCORE_STATUS" -ne 0 ]]; then
+    echo "Scoring result poll failed with exit code $SCORE_STATUS." >&2
+    exit "$SCORE_STATUS"
+fi
 
 "$VENV_PATH/bin/python" "$REPO_ROOT/lcoj-cms/teacher-tools/export_results.py" \
     --contest-id "$CONTEST_ID" \
