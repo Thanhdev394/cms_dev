@@ -1,0 +1,129 @@
+name: CMS Smoke Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cms-smoke:
+    name: Install and exercise LCOJ-CMS
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CMS_CONFIG: /usr/local/etc/cms.conf
+      CMS_VENV: /opt/cms-venv
+
+    steps:
+      - name: Check out CMS source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: lcoj-cms/core/requirements.txt
+
+      - name: Install CMS, PostgreSQL, isolate, and initial admin
+        env:
+          CMS_DB_PASSWORD: ci-cms-smoke-database-password
+          CMS_ADMIN_USER: ci-admin
+          CMS_ADMIN_PASSWORD: ci-admin-smoke-password
+        run: |
+          export CMS_PYTHON="$(command -v python)"
+          sudo --preserve-env=CMS_PYTHON,CMS_DB_PASSWORD,CMS_ADMIN_USER,CMS_ADMIN_PASSWORD \
+            bash ./lcoj-cms/core/install_cms.sh
+          echo "/opt/cms-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run branding, Themis import, accounts, evaluation, standings, and proctor smoke tests
+        run: bash ./lcoj-cms/core/ci_smoke_test.sh
+
+      - name: Validate Windows host scripts
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          batch_files = sorted(Path("lcoj-cms/windows-host").glob("*.bat"))
+          if len(batch_files) != 3:
+              raise SystemExit(f"Expected three Windows batch files, found {len(batch_files)}.")
+          for path in batch_files:
+              data = path.read_bytes()
+              data.decode("ascii")
+              if data.startswith(b"\xef\xbb\xbf"):
+                  raise SystemExit(f"{path}: UTF-8 BOM is not allowed.")
+              if data.count(b"\n") != data.count(b"\r\n"):
+                  raise SystemExit(f"{path}: line endings must be CRLF only.")
+              if b"wmic" in data.lower():
+                  raise SystemExit(f"{path}: wmic is not allowed.")
+              print(f"{path}: ASCII, CRLF, no BOM, no wmic")
+
+          first = Path("lcoj-cms/windows-host/1_CAI_DAT_LAN_DAU.bat").read_text(encoding="ascii")
+          start = Path("lcoj-cms/windows-host/2_MO_PHONG_THI.bat").read_text(encoding="ascii")
+          stop = Path("lcoj-cms/windows-host/3_TAT_PHONG_THI.bat").read_text(encoding="ascii")
+          if "wsl.exe --import" not in first or "netsh advfirewall" not in first:
+              raise SystemExit("Initial setup batch file is missing WSL import or firewall setup.")
+          if "interface portproxy" not in start or "manage_services.sh start" not in start:
+              raise SystemExit("Start batch file is missing dynamic portproxy or CMS startup.")
+          if "manage_services.sh stop" not in stop or "wsl.exe --shutdown" not in stop:
+              raise SystemExit("Stop batch file is missing CMS stop or WSL shutdown.")
+          print("Windows host workflow checks passed.")
+          PY
+
+      - name: Stop CMS services and PostgreSQL
+        if: always()
+        run: |
+          if [[ -x /opt/lcoj-cms/core/manage_services.sh ]]; then
+            sudo bash /opt/lcoj-cms/core/manage_services.sh stop || true
+          fi
+
+      - name: Upload CMS logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cms-smoke-logs
+          path: |
+            /var/log/cms
+            /var/local/log/cms
+            /opt/cms-venv/log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Summarize usage in Vietnamese
+        if: always()
+        env:
+          JOB_RESULT: ${{ job.status }}
+        run: |
+          {
+            printf '## LCOJ-CMS: kiểm tra tích hợp\n\nTrạng thái smoke test: **%s**.\n\n' "$JOB_RESULT"
+            cat <<'EOF'
+          ### Dùng nhanh trên Windows 10/11 với WSL2 Ubuntu 22.04
+
+          1. Mở Ubuntu trong WSL2, vào thư mục mã nguồn và cài CMS. Đặt mật khẩu PostgreSQL mạnh. Trên Ubuntu 22.04, installer tự dựng Python 3.11 nếu chưa có; có thể chỉ rõ bằng biến `CMS_PYTHON`.
+
+             `sudo CMS_DB_PASSWORD='mat-khau-manh' bash lcoj-cms/core/install_cms.sh`
+
+          2. Import contest, task Themis và tài khoản với số lượng tùy ý `N`:
+
+             `/opt/cms-venv/bin/cmsImportContest -y --loader italy_yaml /duong-dan/contest`
+
+             `/opt/cms-venv/bin/python lcoj-cms/teacher-tools/themis2cms.py /duong-dan/themis --contest-id ID --cms-import-task /opt/cms-venv/bin/cmsImportTask`
+
+             `/opt/cms-venv/bin/python lcoj-cms/teacher-tools/gen_accounts.py --count N --contest-id ID --prefix SBD --pdf-out accounts.pdf --server-ip DIA-CHI-LAN --cms-import-user /opt/cms-venv/bin/cmsImportUser`
+
+          3. Gắn thương hiệu bảng xếp hạng, xuất Top-K và khởi chạy dịch vụ cho contest ID:
+
+             `/opt/cms-venv/bin/python lcoj-cms/core/brand_dashboard.py --logo logo.png --title "Ten ky thi" --top-k K`
+
+             `/opt/cms-venv/bin/python lcoj-cms/teacher-tools/export_results.py --contest-id ID --top-k K`
+
+             `sudo bash /opt/lcoj-cms/core/manage_services.sh start ID`
+
+          4. Trên Windows chạy `1_CAI_DAT_LAN_DAU.bat` một lần, `2_MO_PHONG_THI.bat ID` để mở phòng thi, và `3_TAT_PHONG_THI.bat` để dừng dịch vụ. Admin chỉ truy cập nội bộ qua `http://localhost:8889`; các cổng LAN dành cho thí sinh, ranking và proctor là 8888, 8890, 8891.
+
+          Các tiện ích và script Windows nằm trong thư mục `lcoj-cms/`. Dùng `--count N` và `--top-k K` để điều chỉnh quy mô; không cần sửa mã nguồn.
+          EOF
+          } >> "$GITHUB_STEP_SUMMARY"
