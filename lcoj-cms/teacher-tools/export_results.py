@@ -59,6 +59,7 @@ def load_rows(contest_id: int, include_hidden: bool):
                 "task_scores": task_scores,
                 "total": total,
             })
+        task_names = [task.name for task in tasks]
 
     records.sort(
         key=lambda record: (
@@ -75,10 +76,10 @@ def load_rows(contest_id: int, include_hidden: bool):
             rank = position
         record["rank"] = rank
         prior_score = record["total"]
-    return tasks, records
+    return task_names, records
 
 
-def make_output_rows(tasks, records, top_k: int):
+def make_output_rows(task_names, records, top_k: int):
     tie_positions: set[int] = set()
     if 0 < top_k < len(records) and score_equal(
         records[top_k - 1]["total"], records[top_k]["total"]
@@ -107,13 +108,13 @@ def make_output_rows(tasks, records, top_k: int):
             "Hạng": record["rank"],
             "SBD": record["username"],
         }
-        for task, score in zip(tasks, record["task_scores"]):
-            row["Điểm - " + task.name] = score
+        for task_name, score in zip(task_names, record["task_scores"]):
+            row["Điểm - " + task_name] = score
         row[CSV_TOTAL_HEADER] = record["total"]
         row[CSV_RESULT_HEADER] = result
         output.append((row, selected, at_tie_boundary))
     headers = [*CSV_HEADERS]
-    headers.extend("Điểm - " + task.name for task in tasks)
+    headers.extend("Điểm - " + task_name for task_name in task_names)
     headers.extend([CSV_TOTAL_HEADER, CSV_RESULT_HEADER])
     return headers, output
 
