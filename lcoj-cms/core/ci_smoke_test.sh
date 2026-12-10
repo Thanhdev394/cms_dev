@@ -148,7 +148,16 @@ PY
 # ResourceService owns the configured CMS service lifecycle. Start the stack
 # with this contest so it launches CWS, Checker, ScoringService,
 # EvaluationService, Worker, and the other configured services before grading.
-sudo bash "$SCRIPT_DIR/manage_services.sh" start "$CONTEST_ID"
+SERVICE_START_LOG="$WORK_DIR/service-start.log"
+set +e
+sudo bash "$SCRIPT_DIR/manage_services.sh" start "$CONTEST_ID" 2>&1 | tee "$SERVICE_START_LOG"
+SERVICE_START_STATUS=${PIPESTATUS[0]}
+set -e
+if [[ "$SERVICE_START_STATUS" -ne 0 ]]; then
+    SERVICE_START_DETAIL="$(tail -n 30 "$SERVICE_START_LOG" | tr '\n' ' ')"
+    printf '::error title=CMS service startup failed::%s\n' "$SERVICE_START_DETAIL"
+    exit "$SERVICE_START_STATUS"
+fi
 "$VENV_PATH/bin/python" <<'PY'
 import time
 
