@@ -22,7 +22,7 @@ report_smoke_error() {
         "$line" "$status" "$command"
     return "$status"
 }
-trap 'report_smoke_error "$?" "${BASH_LINENO[0]:-0}" "$BASH_COMMAND"' ERR
+trap 'report_smoke_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 CMS_LOG_DIR="/var/local/log/cms"
 dump_scoring_timeout_diagnostics() {
@@ -363,12 +363,21 @@ elif [[ "$SCORE_STATUS" -ne 0 ]]; then
     exit "$SCORE_STATUS"
 fi
 
+EXPORT_LOG="$WORK_DIR/results-export.log"
+set +e
 "$VENV_PATH/bin/python" "$REPO_ROOT/lcoj-cms/teacher-tools/export_results.py" \
     --contest-id "$CONTEST_ID" \
     --top-k 4 \
     --csv-out "$RESULTS_CSV" \
     --xlsx-out "$RESULTS_XLSX" \
-    --config "$CMS_CONFIG_PATH"
+    --config "$CMS_CONFIG_PATH" 2>&1 | tee "$EXPORT_LOG"
+EXPORT_STATUS=${PIPESTATUS[0]}
+set -e
+if [[ "$EXPORT_STATUS" -ne 0 ]]; then
+    EXPORT_DETAIL="$(tail -n 30 "$EXPORT_LOG" | tr '\n' ' ')"
+    printf '::error title=CMS results export failed::%s\n' "$EXPORT_DETAIL"
+    exit "$EXPORT_STATUS"
+fi
 
 "$VENV_PATH/bin/python" - "$RESULTS_CSV" "$RESULTS_XLSX" <<'PY'
 import csv
